@@ -187,7 +187,11 @@ _is_hip = is_hip()
 _is_xpu = is_xpu()
 
 if _is_hip:
-    from sglang.kernels.ops.attention.dsa.triton_kernel import get_valid_kv_indices
+    from sglang.kernels.ops.attention.dsa.triton_kernel import (
+        _FUSED_VALID_KV_MAX_BS,
+        build_valid_kv_indptr_and_indices,
+        get_valid_kv_indices,
+    )
     from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
 
     try:
@@ -1068,6 +1072,11 @@ class DeepseekSparseAttnBackend(
                 dtype=torch.int32,
                 device=self.device,
             )
+
+            self.kv_valid_counts = torch.zeros(
+                (max_bs,), dtype=torch.int32, device=self.device
+            )
+
             # Aiter mla_decode_fwd supports num_heads multiples of 16 in range [16, 128].
             # For models with fewer heads per GPU (e.g. GLM-5 64 heads / TP8 = 8), need to pad the heads to 16.
             self.need_pad_heads = self.num_q_heads < 16
@@ -4585,13 +4594,16 @@ class DeepseekSparseAttnBackend(
             )
 
         kv_indptr = self.kv_indptr
-
-        non_minus1_mask = page_table_1 != -1
-        non_minus1_counts = non_minus1_mask.sum(dim=1)
-        kv_indptr[1 : bs + 1] = torch.cumsum(non_minus1_counts, dim=0)
-
         kv_indices = self.kv_indices
-        get_valid_kv_indices(page_table_1, kv_indptr, kv_indices, bs)
+        if 0 < bs <= _FUSED_VALID_KV_MAX_BS and page_table_1.stride(1) == 1:
+            build_valid_kv_indptr_and_indices(
+                page_table_1, kv_indptr, kv_indices, bs, self.kv_valid_counts
+            )
+        else:
+            non_minus1_mask = page_table_1 != -1
+            non_minus1_counts = non_minus1_mask.sum(dim=1)
+            kv_indptr[1 : bs + 1] = torch.cumsum(non_minus1_counts, dim=0)
+            get_valid_kv_indices(page_table_1, kv_indptr, kv_indices, bs)
 
         kv_last_page_lens = metadata.cu_seqlens_q
         if kv_cache.dtype == fp8_dtype:
